@@ -58,7 +58,17 @@
 (use-package! agent-shell
   :defer t
   :init
-  (add-hook 'agent-shell-mode-hook #'doom-mark-buffer-as-real-h)
+  ;; Doom only files buffers into a perspective from `doom-switch-buffer-hook',
+  ;; which runs off `window-buffer-change-functions' — too early for an agent
+  ;; shell (not yet in `agent-shell-mode', so `doom-unreal-buffer-p' rejects it)
+  ;; and with the wrong buffer current when the shell opens in another window.
+  ;; Merely selecting that window later never re-fires it, so the buffer stays
+  ;; invisible to `+vertico/switch-workspace-buffer'. Register it by hand.
+  (add-hook! 'agent-shell-mode-hook
+    (defun +agent-shell-register-buffer-h ()
+      (doom-mark-buffer-as-real-h)
+      (when (bound-and-true-p persp-mode)
+        (persp-add-buffer (current-buffer) (get-current-persp) nil nil))))
   :custom
   ;; `M-x agent-shell' goes straight to Claude Code, no agent picker.
   (agent-shell-preferred-agent-config 'claude-code)
