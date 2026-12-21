@@ -20,10 +20,11 @@
 #
 # Nothing here is named `.git`, so <root> is not a work tree and git run there
 # discovers nothing. That is deliberate: it means no stray `git add` can ever
-# reach __wt/. Use `wt git ...` to drive the tooling repo.
+# reach __wt/. Use `wt tgit ...` for the tooling repo, `wt wgit ...` for the
+# project repo.
 #
 # The resulting worktree path goes to stdout, alone. Diagnostics goes to stderr.
-# `wt git` is the exception: it passes git's own output through untouched.
+# `wt tgit`/`wt wgit` are the exceptions: they pass git's output through.
 
 set -euo pipefail
 
@@ -46,7 +47,8 @@ usage: $PROGNAME <command> [args]
   apply [dir...]           re-apply templates to existing worktrees
   repair                   fix worktree pointers after the root was copied/moved
   ls                       list worktrees with upstream and status
-  git <args...>            run git against the root's tooling repo
+  tgit <args...>           run git against the root's tooling repo (work tree = root)
+  wgit <args...>           run git against the project's bare repo
   help                     this
 
 common options:
@@ -119,7 +121,7 @@ flatten() { printf '%s\n' "${1//\//_}"; }
 # machine-wide shared layer: content common to every root lives on the tooling
 # repo's default branch instead, and reaches a root by merge rather than by a
 # runtime lookup. That trades instant propagation for history and reviewable
-# per-root divergence (`wt git diff main`).
+# per-root divergence (`wt tgit diff main`).
 #
 # __wt/hooks IS tracked by the tooling repo; __wt/templates is not, because it
 # holds credentials. See the .gitignore written by init_root_scaffolding.
@@ -410,15 +412,30 @@ cmd_adopt() {
   emit "$target/$TREES/$def"
 }
 
-# ---------------------------------------------------------------- tooling repo
+# ---------------------------------------------------------------- the two repos
+#
+# A root holds two repositories, and neither is named `.git`, so neither can be
+# reached by ordinary discovery. These supply the paths:
+#
+#   tgit -> .tooling_git   the root's own tooling, work tree = the root
+#   wgit -> .worktrees_git the project's history, bare
+#
+# Both pass git's output through untouched and return its exit status.
 
-# Drive the root's tooling repo, which has no `.git` of its own on purpose.
 # --work-tree is computed from ROOT at run time rather than stored as
 # core.worktree, so a root that is copied or moved keeps working.
-cmd_git() {
+cmd_tgit() {
   need_root
   [ -d "$ROOT/$TOOLING_GIT" ] || die "no $TOOLING_GIT in $ROOT"
   git --git-dir="$ROOT/$TOOLING_GIT" --work-tree="$ROOT" "$@"
+}
+
+# No --work-tree: this repository is bare by design. Commands needing one
+# (status, add, commit) belong in a worktree under trees/, where ordinary git
+# works; wgit is for refs, config, remotes and worktree administration.
+cmd_wgit() {
+  need_root
+  git --git-dir="$BARE" "$@"
 }
 
 cmd_new() {
@@ -728,7 +745,8 @@ case $cmd in
   rm)                cmd_rm "$@";;
   apply)             cmd_apply "$@";;
   repair)            cmd_repair "$@";;
-  git)               cmd_git "$@";;
+  tgit)              cmd_tgit "$@";;
+  wgit)              cmd_wgit "$@";;
   ls)                cmd_ls "$@";;
   help|-h|--help)    usage; exit 0;;
   *)                 die "unknown command '$cmd' (try: $PROGNAME help)";;

@@ -184,7 +184,7 @@ teardown() { teardown_fixture; }
   make_root
   # content from the tooling repo's default branch lands in the root
   [ -f "$ROOT/TOOLING.md" ]
-  run wt_at "$ROOT" git log --oneline
+  run wt_at "$ROOT" tgit log --oneline
   [ "$status" -eq 0 ]
   [[ "$output" == *"tooling base"* ]]
 }
@@ -195,14 +195,14 @@ teardown() { teardown_fixture; }
   seed_template "$ROOT/__wt" .envrc.private "SECRET=1"
 
   # -uall: git collapses untracked directories to `?? __wt/` otherwise
-  run wt_at "$ROOT" git status --porcelain -uall
+  run wt_at "$ROOT" tgit status --porcelain -uall
   [ "$status" -eq 0 ]
   [[ "$output" == *"__wt/hooks/post-create"* ]]
   [[ "$output" != *"templates"* ]]
 
   # and -A cannot drag the credential in
-  wt_at "$ROOT" git add -A
-  run wt_at "$ROOT" git diff --cached --name-only
+  wt_at "$ROOT" tgit add -A
+  run wt_at "$ROOT" tgit diff --cached --name-only
   [[ "$output" != *".envrc.private"* ]]
 }
 
@@ -210,7 +210,7 @@ teardown() { teardown_fixture; }
   export WT_TOOLING_REPO="$FIXTURE/no-such-repo.git"
   make_root
   [ -d "$ROOT/.tooling_git" ]
-  run wt_at "$ROOT" git status --porcelain
+  run wt_at "$ROOT" tgit status --porcelain
   [ "$status" -eq 0 ]
 }
 
@@ -552,4 +552,22 @@ drifted_worktree() {
   [ "${lines[0]}" = "$ROOT/trees/feature-flat" ]
   # co repairs the missing upstream here, and says so -- on stderr
   [[ "$stderr" == *"set upstream"* ]]
+}
+
+@test "wgit drives the bare project repo, tgit the tooling repo" {
+  make_root
+  # wgit sees project branches; the tooling repo has none of them
+  run wt_at "$ROOT" wgit branch --list feature-flat
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"feature-flat"* ]]
+
+  run wt_at "$ROOT" tgit branch --list feature-flat
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+
+  # and they report different git dirs
+  run wt_at "$ROOT" wgit rev-parse --git-dir
+  [[ "$output" == *".worktrees_git"* ]]
+  run wt_at "$ROOT" tgit rev-parse --git-dir
+  [[ "$output" == *".tooling_git"* ]]
 }
