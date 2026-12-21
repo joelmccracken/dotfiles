@@ -17,7 +17,7 @@ teardown() { teardown_fixture; }
 @test "co on a remote-only branch creates the local branch and sets upstream" {
   make_root
   # make it genuinely remote-only; a bare clone would otherwise have it locally
-  git --git-dir="$ROOT/worktrees_git" branch -D feature-flat
+  git --git-dir="$ROOT/.worktrees_git" branch -D feature-flat
   run "$WT" co feature-flat
   [ "$status" -eq 0 ]
 
@@ -128,7 +128,7 @@ teardown() { teardown_fixture; }
   [ "$status" -eq 0 ]
 
   # the registration is gone ...
-  run git --git-dir="$ROOT/worktrees_git" worktree list --porcelain
+  run git --git-dir="$ROOT/.worktrees_git" worktree list --porcelain
   [[ "$output" != *"feature-flat"* ]]
   # ... and the branch survived, because --branch was not passed
   branch_exists feature-flat
@@ -149,7 +149,7 @@ teardown() { teardown_fixture; }
 @test "a wrong upstream is reported by ls and left alone" {
   make_root
   "$WT" co feature-flat >/dev/null
-  git --git-dir="$ROOT/worktrees_git" branch --set-upstream-to=origin/main feature-flat
+  git --git-dir="$ROOT/.worktrees_git" branch --set-upstream-to=origin/main feature-flat
 
   run "$WT" ls
   [ "$status" -eq 0 ]
@@ -209,7 +209,7 @@ teardown() { teardown_fixture; }
 @test "an unreachable tooling repo still yields a usable root" {
   export WT_TOOLING_REPO="$FIXTURE/no-such-repo.git"
   make_root
-  [ -d "$ROOT/tooling_git" ]
+  [ -d "$ROOT/.tooling_git" ]
   run wt_at "$ROOT" git status --porcelain
   [ "$status" -eq 0 ]
 }
@@ -259,7 +259,7 @@ teardown() { teardown_fixture; }
 
 @test "clone sets push.autoSetupRemote so the first push wires the upstream" {
   make_root
-  [ "$(git --git-dir="$ROOT/worktrees_git" config --get push.autoSetupRemote)" = true ]
+  [ "$(git --git-dir="$ROOT/.worktrees_git" config --get push.autoSetupRemote)" = true ]
 
   "$WT" new brand-new >/dev/null
   git -C "$ROOT/trees/brand-new" push -q
@@ -268,7 +268,7 @@ teardown() { teardown_fixture; }
 
 @test "clone sets remote.pushDefault so magit's P p has a target" {
   make_root
-  [ "$(git --git-dir="$ROOT/worktrees_git" config --get remote.pushDefault)" = origin ]
+  [ "$(git --git-dir="$ROOT/.worktrees_git" config --get remote.pushDefault)" = origin ]
 }
 
 @test "ls falls back to the push-remote when there is no upstream" {
@@ -312,7 +312,7 @@ teardown() { teardown_fixture; }
   [ "$status" -eq 0 ]
   [ "$output" = "$FIXTURE/adopted/trees/main" ]
 
-  [ "$(git --git-dir="$FIXTURE/adopted/worktrees_git" rev-parse --is-bare-repository)" = true ]
+  [ "$(git --git-dir="$FIXTURE/adopted/.worktrees_git" rev-parse --is-bare-repository)" = true ]
   [ "$(git -C "$FIXTURE/adopted/trees/main" branch --show-current)" = main ]
   [ -d "$FIXTURE/adopted/__wt/templates" ]
   [ -d "$FIXTURE/adopted/__wt/hooks" ]
@@ -341,7 +341,7 @@ teardown() { teardown_fixture; }
   run wt_at "$FIXTURE" adopt "$FIXTURE/myclone" adopted
   [ "$status" -eq 0 ]
 
-  run git --git-dir="$FIXTURE/adopted/worktrees_git" worktree list --porcelain
+  run git --git-dir="$FIXTURE/adopted/.worktrees_git" worktree list --porcelain
   [[ "$output" == *"$FIXTURE/adopted/trees/main"* ]]
   [[ "$output" != *"$FIXTURE/srcwt"* ]]
 }
@@ -352,7 +352,7 @@ teardown() { teardown_fixture; }
 
   run wt_at "$FIXTURE" adopt "$FIXTURE/myclone" adopted
   [ "$status" -eq 0 ]
-  [ "$(git --git-dir="$FIXTURE/adopted/worktrees_git" \
+  [ "$(git --git-dir="$FIXTURE/adopted/.worktrees_git" \
          rev-parse --abbrev-ref --symbolic-full-name 'main@{upstream}')" = "origin/main" ]
 }
 
@@ -421,19 +421,19 @@ teardown() { teardown_fixture; }
 
   # a plain copy leaves BOTH ends pointing at the original, so git run inside
   # the copy drives the original repository
-  [[ "$(cat "$FIXTURE/copy/trees/feature-flat/.git")" == *"$ROOT/worktrees_git"* ]]
-  [ "$(git -C "$FIXTURE/copy/trees/feature-flat" rev-parse --git-common-dir)" = "$ROOT/worktrees_git" ]
+  [[ "$(cat "$FIXTURE/copy/trees/feature-flat/.git")" == *"$ROOT/.worktrees_git"* ]]
+  [ "$(git -C "$FIXTURE/copy/trees/feature-flat" rev-parse --git-common-dir)" = "$ROOT/.worktrees_git" ]
 
   run wt_at "$FIXTURE/copy/trees/main" repair
   [ "$status" -eq 0 ]
 
-  [[ "$(cat "$FIXTURE/copy/trees/feature-flat/.git")" == *"$FIXTURE/copy/worktrees_git"* ]]
-  [ "$(git -C "$FIXTURE/copy/trees/feature-flat" rev-parse --git-common-dir)" = "$FIXTURE/copy/worktrees_git" ]
-  git --git-dir="$FIXTURE/copy/worktrees_git" worktree list --porcelain | grep -q "$FIXTURE/copy/trees/feature-flat"
+  [[ "$(cat "$FIXTURE/copy/trees/feature-flat/.git")" == *"$FIXTURE/copy/.worktrees_git"* ]]
+  [ "$(git -C "$FIXTURE/copy/trees/feature-flat" rev-parse --git-common-dir)" = "$FIXTURE/copy/.worktrees_git" ]
+  git --git-dir="$FIXTURE/copy/.worktrees_git" worktree list --porcelain | grep -q "$FIXTURE/copy/trees/feature-flat"
 
   # and the original is untouched
-  [[ "$(cat "$ROOT/trees/feature-flat/.git")" == *"$ROOT/worktrees_git"* ]]
-  [ "$(git -C "$ROOT/trees/feature-flat" rev-parse --git-common-dir)" = "$ROOT/worktrees_git" ]
+  [[ "$(cat "$ROOT/trees/feature-flat/.git")" == *"$ROOT/.worktrees_git"* ]]
+  [ "$(git -C "$ROOT/trees/feature-flat" rev-parse --git-common-dir)" = "$ROOT/.worktrees_git" ]
 }
 
 @test "repair skips __wt and reports when there is nothing to do" {

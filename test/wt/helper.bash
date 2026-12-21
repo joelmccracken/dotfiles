@@ -2,7 +2,8 @@
 #
 # Each test gets a throwaway workspace: a bare "origin" with a known set of
 # branches, and a root built from it by `wt clone`. HOME is redirected into the
-# fixture so the real ~/.config/wt can never take part.
+# fixture, and WT_TOOLING_REPO points at a local stand-in, so nothing reaches the
+# network or touches real config.
 
 WT="${WT:-$BATS_TEST_DIRNAME/../../bin/wt}"
 
@@ -102,17 +103,14 @@ wt_at() {
   ( cd "$dir" && "$WT" "$@" )
 }
 
-# Seed a template into a layer. seed_template <layer-dir> <relpath> <content>
-#   layer-dir is either "$ROOT/__wt" or a directory under $WT_SHARED_DIR
+# seed_template <layer-dir> <relpath> <content> -- layer-dir is "$ROOT/__wt"
 seed_template() {
   local layer=$1 rel=$2 content=$3
   mkdir -p "$layer/templates/$(dirname "$rel")"
   printf '%s\n' "$content" > "$layer/templates/$rel"
 }
 
-# seed_hook <hooks-dir> <event> <body> -- the directory is given directly, since
-# the shared repo is kind-first (hooks/common, hooks/<name>) while a root's own
-# hooks live at __wt/hooks.
+# seed_hook <hooks-dir> <event> <body> -- the hooks directory is given directly.
 seed_hook() {
   local dir=$1 event=$2 body=$3
   mkdir -p "$dir"
@@ -131,5 +129,5 @@ require_expect() {
     skip "expect not on PATH (nix shell nixpkgs#bats nixpkgs#expect -c bats test/wt/)"
 }
 
-upstream_of() { git --git-dir="$ROOT/worktrees_git" rev-parse --abbrev-ref --symbolic-full-name "$1@{upstream}" 2>/dev/null; }
-branch_exists() { git --git-dir="$ROOT/worktrees_git" rev-parse --verify --quiet "refs/heads/$1" >/dev/null 2>&1; }
+upstream_of() { git --git-dir="$ROOT/.worktrees_git" rev-parse --abbrev-ref --symbolic-full-name "$1@{upstream}" 2>/dev/null; }
+branch_exists() { git --git-dir="$ROOT/.worktrees_git" rev-parse --verify --quiet "refs/heads/$1" >/dev/null 2>&1; }

@@ -4,8 +4,8 @@
 # Layout it manages (a "root"):
 #
 #   <root>/
-#   |-- worktrees_git/   bare repo the worktrees come from
-#   |-- tooling_git/     repo for the root's own tooling, work tree = <root>
+#   |-- .worktrees_git/  bare repo the worktrees come from
+#   |-- .tooling_git/    repo for the root's own tooling, work tree = <root>
 #   |-- trees/           one flat directory per worktree
 #   |   |-- main/        default-branch worktree
 #   |   `-- <dir>/
@@ -67,15 +67,15 @@ EOF
 
 # ---------------------------------------------------------------- root lookup
 
-WORKTREES_GIT=worktrees_git   # the project's bare repo
-TOOLING_GIT=tooling_git       # the root's own tooling repo
+WORKTREES_GIT=.worktrees_git  # the project's bare repo
+TOOLING_GIT=.tooling_git      # the root's own tooling repo
 TREES=trees                   # where worktree directories live
 
 # Upstream for a new root's tooling repo. Overridable so the tests can point at
 # a local fixture instead of reaching the network.
 TOOLING_REPO=${WT_TOOLING_REPO:-git@github.com:joelmccracken/wt-config.git}
 
-# Walk up from cwd until we find a directory holding a bare worktrees_git.
+# Walk up from cwd until we find a directory holding a bare .worktrees_git.
 # Note this deliberately does NOT look for `.git`: a worktree's own .git file
 # would otherwise match before we reach the root that contains it.
 find_root() {
