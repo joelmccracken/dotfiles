@@ -1,0 +1,24 @@
+# Drive wt's interactive reconciliation prompt.
+#
+#   expect interactive.exp <wt-binary> <rm-target> <reply>
+#
+# spawn gives the child a pty, which is what makes `[ -t 0 ]` true and lets the
+# `read </dev/tty` inside reconcile() find a terminal to read from. Without a
+# pty wt takes the non-interactive path and aborts instead of prompting.
+
+set timeout 15
+set wtbin  [lindex $argv 0]
+set target [lindex $argv 1]
+set reply  [lindex $argv 2]
+
+spawn $wtbin rm $target
+
+expect {
+    -re {\[p/d/a\]} { send -- "$reply\r" }
+    timeout         { puts stderr "TIMEOUT: no reconciliation prompt appeared"; exit 97 }
+    eof             { puts stderr "EOF: process exited without prompting"; exit 98 }
+}
+
+expect eof
+catch wait result
+exit [lindex $result 3]

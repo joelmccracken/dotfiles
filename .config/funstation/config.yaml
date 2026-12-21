@@ -71,4 +71,3 @@ properties:
     params:
       repoUrl: "git@github.com:joelmccracken/workstation_hub"
       path: "~/Projects/workstation_hub"
-      branch: master

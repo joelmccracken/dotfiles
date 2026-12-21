@@ -344,4 +344,3 @@ obsidian/
 .shell-rc-home-manager.zsh
 .config/direnv/direnv.toml
 .config/direnv/lib/hm-nix-direnv.sh
-

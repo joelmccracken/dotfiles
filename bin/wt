@@ -1,0 +1,735 @@
+#!/usr/bin/env bash
+# wt -- git worktree workspace tool
+#
+# Layout it manages (a "root"):
+#
+#   <root>/
+#   |-- worktrees_git/   bare repo the worktrees come from
+#   |-- tooling_git/     repo for the root's own tooling, work tree = <root>
+#   |-- trees/           one flat directory per worktree
+#   |   |-- main/        default-branch worktree
+#   |   `-- <dir>/
+#   |-- __wt/
+#   |   |-- hooks/       tracked by tooling_git
+#   |   `-- templates/   NOT tracked -- holds credentials
+#   `-- CLAUDE.md, ...   whatever the tooling repo tracks
+#
+# tooling_git is a clone of a shared tooling repo. Content common to every root
+# lives on its default branch; a root may carry its own branch on top. There is
+# no machine-wide shared config directory -- git branches do that job.
+#
+# Nothing here is named `.git`, so <root> is not a work tree and git run there
+# discovers nothing. That is deliberate: it means no stray `git add` can ever
+# reach __wt/. Use `wt git ...` to drive the tooling repo.
+#
+# The resulting worktree path goes to stdout, alone. Diagnostics goes to stderr.
+# `wt git` is the exception: it passes git's own output through untouched.
+
+set -euo pipefail
+
+PROGNAME=${0##*/}
+
+warn() { printf '%s: %s\n' "$PROGNAME" "$*" >&2; }
+die()  { warn "$*"; exit 1; }
+say()  { printf '%s\n' "$*" >&2; }
+emit() { printf '%s\n' "$*"; }
+
+usage() {
+  cat >&2 <<EOF
+usage: $PROGNAME <command> [args]
+
+  clone <url> [dir]        create a root from a remote
+  adopt <clone> <dir>      create a root from an existing local clone
+  new <branch> [dir]       create a NEW branch and a worktree for it
+  co <branch> [dir]        check out an EXISTING branch, local or remote
+  rm <dir|branch>          remove a worktree (keeps the branch)
+  apply [dir...]           re-apply templates to existing worktrees
+  repair                   fix worktree pointers after the root was copied/moved
+  ls                       list worktrees with upstream and status
+  git <args...>            run git against the root's tooling repo
+  help                     this
+
+common options:
+  --on-conflict=port-back|discard|abort   non-interactive reconciliation
+  --force                  override dirty-tree and unmerged-branch guards
+
+new/co options:
+  --from <ref>             start point for new (default: origin/<default>)
+  --no-fetch               skip the fetch before creating
+
+rm options:
+  --branch                 also delete the branch
+
+apply options:
+  --dry-run                report drift without writing
+EOF
+}
+
+# ---------------------------------------------------------------- root lookup
+
+WORKTREES_GIT=worktrees_git   # the project's bare repo
+TOOLING_GIT=tooling_git       # the root's own tooling repo
+TREES=trees                   # where worktree directories live
+
+# Upstream for a new root's tooling repo. Overridable so the tests can point at
+# a local fixture instead of reaching the network.
+TOOLING_REPO=${WT_TOOLING_REPO:-git@github.com:joelmccracken/wt-config.git}
+
+# Walk up from cwd until we find a directory holding a bare worktrees_git.
+# Note this deliberately does NOT look for `.git`: a worktree's own .git file
+# would otherwise match before we reach the root that contains it.
+find_root() {
+  local d=$PWD
+  while [ "$d" != / ]; do
+    if [ -d "$d/$WORKTREES_GIT" ] &&
+       [ "$(git --git-dir="$d/$WORKTREES_GIT" rev-parse --is-bare-repository 2>/dev/null || true)" = true ]; then
+      printf '%s\n' "$d"
+      return 0
+    fi
+    d=$(dirname "$d")
+  done
+  return 1
+}
+
+need_root() {
+  ROOT=$(find_root) || die "not inside a wt root (no bare $WORKTREES_GIT found above $PWD)"
+  BARE="$ROOT/$WORKTREES_GIT"
+}
+
+gb() { git --git-dir="$BARE" "$@"; }
+
+default_branch() { gb symbolic-ref --short HEAD; }
+
+has_local()  { gb rev-parse --verify --quiet "refs/heads/$1" >/dev/null 2>&1; }
+has_remote() { gb rev-parse --verify --quiet "refs/remotes/origin/$1" >/dev/null 2>&1; }
+
+# which remote `git push` would target, following git's precedence.
+push_remote_for() {
+  local r
+  r=$(gb config --get "branch.$1.pushRemote" 2>/dev/null || true)
+  [ -n "$r" ] || r=$(gb config --get remote.pushDefault 2>/dev/null || true)
+  printf '%s' "$r"
+}
+
+flatten() { printf '%s\n' "${1//\//_}"; }
+
+# ---------------------------------------------------------------- config layers
+
+# Hooks and templates both come from the root's own __wt/. There is no
+# machine-wide shared layer: content common to every root lives on the tooling
+# repo's default branch instead, and reaches a root by merge rather than by a
+# runtime lookup. That trades instant propagation for history and reviewable
+# per-root divergence (`wt git diff main`).
+#
+# __wt/hooks IS tracked by the tooling repo; __wt/templates is not, because it
+# holds credentials. See the .gitignore written by init_root_scaffolding.
+root_name() { printf '%s\n' "${ROOT##*/}"; }
+
+hook_dirs() {
+  [ -d "$ROOT/__wt/hooks" ] && printf '%s\n' "$ROOT/__wt/hooks"
+  return 0
+}
+
+template_dirs() {
+  [ -d "$ROOT/__wt/templates" ] && printf '%s\n' "$ROOT/__wt/templates"
+  return 0
+}
+
+# Populate the global TEMPLATES map: relative path -> absolute source.
+# Later layers overwrite earlier ones, most specific wins.
+declare -A TEMPLATES=()
+collect_templates() {
+  TEMPLATES=()
+  local dir src rel
+  while IFS= read -r dir; do
+    while IFS= read -r -d '' src; do
+      rel=${src#"$dir/"}
+      TEMPLATES["$rel"]=$src
+    done < <(find "$dir" -type f -print0)
+  done < <(template_dirs)
+}
+
+apply_templates() {
+  local wt=$1 rel
+  collect_templates
+  for rel in "${!TEMPLATES[@]}"; do
+    mkdir -p "$wt/$(dirname "$rel")"
+    cp -a "${TEMPLATES[$rel]}" "$wt/$rel"
+  done
+}
+
+# runs the root's hook for event, if there is one.
+run_hooks() {
+  local event=$1 wt=$2 branch=$3 dir h f
+  while IFS= read -r dir; do
+    h="$dir/$event"
+    if [ -d "$h" ]; then
+      for f in "$h"/*; do
+        [ -x "$f" ] || continue
+        ( cd "$wt" && WT_ROOT="$ROOT" WT_NAME="$(root_name)" \
+                      WT_BRANCH="$branch" WT_DIR="$wt" "$f" ) \
+          || die "hook failed: $f"
+      done
+    elif [ -x "$h" ]; then
+      ( cd "$wt" && WT_ROOT="$ROOT" WT_NAME="$(root_name)" \
+                    WT_BRANCH="$branch" WT_DIR="$wt" "$h" ) \
+        || die "hook failed: $h"
+    fi
+  done < <(hook_dirs)
+}
+
+# ---------------------------------------------------------------- reconciliation
+
+ON_CONFLICT=${WT_ON_CONFLICT:-}
+
+reconcile() {
+  local wt=$1 rel src
+  collect_templates
+  for rel in "${!TEMPLATES[@]}"; do
+    src=${TEMPLATES[$rel]}
+    [ -f "$wt/$rel" ] || continue
+    cmp -s "$wt/$rel" "$src" && continue
+    local action=$ON_CONFLICT
+    if [ -z "$action" ]; then
+      if [ -t 0 ]; then
+        say ""
+        say "$rel differs from its template ($src):"
+        diff -u "$src" "$wt/$rel" >&2 || true
+        local reply
+        read -r -p "port back / discard / abort? [p/d/a] " reply </dev/tty
+        case $reply in
+          p*) action=port-back;;
+          d*) action=discard;;
+          *)  action=abort;;
+        esac
+      else
+        action=abort
+      fi
+    fi
+    case $action in
+      port-back) cp -a "$wt/$rel" "$src"; say "ported back: $rel -> $src";;
+      discard)   say "discarded local changes to $rel";;
+      abort)     die "$rel differs from its template; resolve it or pass --on-conflict";;
+      *)         die "unknown --on-conflict value '$action'";;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------- running processes
+
+# PIDs whose working directory lies inside $1, with a truncated command line.
+#
+# Removing a worktree out from under a running process leaves an orphan. It
+# keeps running against a deleted inode, holding the disk space and any ports it
+# bound. fun times trying to kill process-compose if this happens.
+#
+# Linux-only: this reads procfs, which macOS does not have. There the check
+# simply does not run.
+procs_in() {
+  local dir=$1 p pid cwd
+  [ -e /proc/self/cwd ] || return 0
+  for p in /proc/[0-9]*; do
+    pid=${p#/proc/}
+    [ "$pid" = "$$" ] && continue
+    cwd=$(readlink "$p/cwd" 2>/dev/null) || continue
+    case "$cwd" in
+      "$dir"|"$dir"/*)
+        printf '%s  %s\n' "$pid" "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null | cut -c1-90)"
+        ;;
+    esac
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------- worktree lookup
+
+# Print "<path>\t<branch>" for the worktree matching $1, which may be a path, a
+# directory name under the root, or a branch name.
+resolve_worktree() {
+  local want=$1 path='' branch='' line
+  while IFS= read -r line; do
+    case $line in
+      'worktree '*) path=${line#worktree }; branch='' ;;
+      'branch '*)   branch=${line#branch refs/heads/} ;;
+      '')
+        if [ -n "$path" ] && [ "$path" != "$BARE" ]; then
+          if [ "$path" = "$want" ] || [ "${path##*/}" = "$want" ] ||
+             [ "$path" = "$ROOT/$TREES/$want" ] || { [ -n "$branch" ] && [ "$branch" = "$want" ]; }; then
+            printf '%s\t%s\n' "$path" "$branch"
+            return 0
+          fi
+        fi
+        path=''; branch=''
+        ;;
+    esac
+  done < <(gb worktree list --porcelain; printf '\n')
+  return 1
+}
+
+guard_target_dir() {
+  local path=$1 branch=$2
+  [ -e "$path" ] || return 0
+  local existing
+  existing=$(git -C "$path" branch --show-current 2>/dev/null || true)
+  if [ "$existing" = "$branch" ]; then
+    die "$path already holds branch '$branch'"
+  fi
+  die "$path already exists and holds branch '${existing:-<unknown>}'"
+}
+
+# ---------------------------------------------------------------- commands
+
+cmd_clone() {
+  local url='' name=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -*) die "unknown option for clone: $1";;
+      *)  if [ -z "$url" ]; then url=$1; elif [ -z "$name" ]; then name=$1;
+          else die "too many arguments to clone"; fi; shift;;
+    esac
+  done
+  [ -n "$url" ] || die "clone needs a URL"
+  if [ -z "$name" ]; then name=${url%/}; name=${name##*/}; name=${name%.git}; fi
+
+  local target=$name
+  case $target in /*) ;; *) target="$PWD/$target";; esac
+  if [ -e "$target" ] && [ -n "$(ls -A "$target" 2>/dev/null || true)" ]; then
+    die "$target is not empty"
+  fi
+
+  mkdir -p "$target"
+  git clone -q --bare "$url" "$target/$WORKTREES_GIT"
+  # clone --bare deliberately sets no fetch refspec, so refs/remotes/* stays empty
+  # and nothing can resolve origin/<branch> as a start point.
+  git --git-dir="$target/$WORKTREES_GIT" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+  # set up upstream remote on push
+  git --git-dir="$target/$WORKTREES_GIT" config push.autoSetupRemote true
+  # set up push remote
+  git --git-dir="$target/$WORKTREES_GIT" config remote.pushDefault origin
+  git --git-dir="$target/$WORKTREES_GIT" fetch -q origin
+
+  ROOT=$target; BARE="$target/$WORKTREES_GIT"
+  local def; def=$(default_branch)
+  init_root_scaffolding "$target"
+  gb worktree add -q "$target/$TREES/$def" "$def"
+  if has_remote "$def"; then
+    gb branch --set-upstream-to="origin/$def" "$def" >/dev/null 2>&1 || true
+  fi
+  apply_templates "$target/$TREES/$def"
+  run_hooks post-clone "$target/$TREES/$def" "$def"
+  emit "$target/$TREES/$def"
+}
+
+# __wt/, trees/, and an empty tooling repo whose work tree is the root. The
+# .gitignore keeps the tooling repo from offering to track the two git
+# directories, the worktrees, or the secrets in __wt/.
+# trees/, __wt/, and a tooling repo cloned from TOOLING_REPO with the root as its
+# work tree -- the same bare-repo-plus-external-work-tree arrangement the home
+# directory uses with ~/.git-dir.
+#
+# If the clone fails (no network, no such repo) an empty tooling repo is created
+# instead, so a root is still usable. That is a warning, not a fatal error.
+init_root_scaffolding() {
+  local target=$1
+  mkdir -p "$target/__wt/templates" "$target/__wt/hooks" "$target/$TREES"
+
+  if [ ! -d "$target/$TOOLING_GIT" ]; then
+    if git clone -q --bare "$TOOLING_REPO" "$target/$TOOLING_GIT" 2>/dev/null; then
+      git --git-dir="$target/$TOOLING_GIT" config --bool core.bare false
+      git --git-dir="$target/$TOOLING_GIT" config \
+        remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+      git --git-dir="$target/$TOOLING_GIT" fetch -q origin 2>/dev/null || true
+      # HEAD already names the default branch; populate index and work tree from it
+      ( cd "$target" && git --git-dir="$target/$TOOLING_GIT" --work-tree=. \
+          checkout -q HEAD -- . ) 2>/dev/null || true
+      say "tooling repo: cloned $TOOLING_REPO, on $(git --git-dir="$target/$TOOLING_GIT" symbolic-ref --short HEAD 2>/dev/null || echo '?')"
+    else
+      warn "could not clone $TOOLING_REPO -- starting an empty tooling repo"
+      git --git-dir="$target/$TOOLING_GIT" init -q --bare
+      git --git-dir="$target/$TOOLING_GIT" config --bool core.bare false
+    fi
+  fi
+
+  # Only written if the tooling repo did not supply one. __wt/hooks is
+  # deliberately NOT ignored -- hooks are meant to be version controlled.
+  # __wt/templates is, because it holds credentials.
+  if [ ! -e "$target/.gitignore" ]; then
+    cat > "$target/.gitignore" <<EOF
+/$WORKTREES_GIT/
+/$TOOLING_GIT/
+/$TREES/
+/__wt/templates/
+EOF
+  fi
+}
+
+cmd_adopt() {
+  local src='' name=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -*) die "unknown option for adopt: $1";;
+      *)  if [ -z "$src" ]; then src=$1; elif [ -z "$name" ]; then name=$1;
+          else die "too many arguments to adopt"; fi; shift;;
+    esac
+  done
+  [ -n "$src" ] || die "adopt needs a directory"
+  # Unlike clone, adopt gets no default name. A source clone's basename is
+  # almost always a collision -- you adopt a sibling, so $PWD/<basename> IS the
+  # source -- and even when it is not, it gives the long name you are migrating
+  # away from. Make the caller choose.
+  [ -n "$name" ] || die "adopt needs an explicit root name: $PROGNAME adopt <clone> <name>"
+  [ -d "$src/.git" ] || die "$src has no .git directory (not a clone)"
+  if [ "$(git -C "$src" rev-parse --is-bare-repository 2>/dev/null || true)" != false ]; then
+    die "$src is already a bare repository, not a clone to adopt"
+  fi
+  local target=$name
+  case $target in /*) ;; *) target="$PWD/$target";; esac
+  if [ -e "$target" ] && [ -n "$(ls -A "$target" 2>/dev/null || true)" ]; then
+    die "$target is not empty"
+  fi
+
+  mkdir -p "$target"
+  cp -a --reflink=auto "$src/.git" "$target/$WORKTREES_GIT"
+  ROOT=$target; BARE="$target/$WORKTREES_GIT"
+  gb config --bool core.bare true
+  gb config push.autoSetupRemote true
+  gb config remote.pushDefault origin
+  gb config --unset core.worktree 2>/dev/null || true
+  # a copy of this wt dir setup ends up with problematic `.git/worktrees` entries.
+  # they all still refer to the original git dir location, and no typical command
+  # (such as worktree prune) would fix it for us.
+  rm -rf "$BARE/worktrees"
+  gb worktree prune
+
+  local def; def=$(git -C "$src" rev-parse --abbrev-ref HEAD)
+  gb symbolic-ref HEAD "refs/heads/$def"
+  init_root_scaffolding "$target"
+  gb worktree add -q "$target/$TREES/$def" "$def"
+  apply_templates "$target/$TREES/$def"
+  run_hooks post-clone "$target/$TREES/$def" "$def"
+  emit "$target/$TREES/$def"
+}
+
+# ---------------------------------------------------------------- tooling repo
+
+# Drive the root's tooling repo, which has no `.git` of its own on purpose.
+# --work-tree is computed from ROOT at run time rather than stored as
+# core.worktree, so a root that is copied or moved keeps working.
+cmd_git() {
+  need_root
+  [ -d "$ROOT/$TOOLING_GIT" ] || die "no $TOOLING_GIT in $ROOT"
+  git --git-dir="$ROOT/$TOOLING_GIT" --work-tree="$ROOT" "$@"
+}
+
+cmd_new() {
+  need_root
+  local branch='' dir='' from='' nofetch=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --from)      from=${2:?--from needs a ref}; shift 2;;
+      --from=*)    from=${1#--from=}; shift;;
+      --no-fetch)  nofetch=1; shift;;
+      --)          shift; branch=${1:?}; shift;;
+      -*)          die "unknown option for new: $1";;
+      *)  if [ -z "$branch" ]; then branch=$1; elif [ -z "$dir" ]; then dir=$1;
+          else die "too many arguments to new"; fi; shift;;
+    esac
+  done
+  [ -n "$branch" ] || die "new needs a branch name"
+
+  if has_local "$branch"; then die "branch '$branch' already exists (use: $PROGNAME co $branch)"; fi
+  if has_remote "$branch"; then die "branch '$branch' already exists on origin (use: $PROGNAME co $branch)"; fi
+
+  [ -n "$nofetch" ] || gb fetch -q origin || true
+  local def start
+  def=$(default_branch)
+  start=${from:-origin/$def}
+  gb rev-parse --verify --quiet "$start" >/dev/null 2>&1 || die "no such start point: $start"
+
+  [ -n "$dir" ] || dir=$(flatten "$branch")
+  local path="$ROOT/$TREES/$dir"
+  guard_target_dir "$path" "$branch"
+
+  # --no-track: a new branch has no remote counterpart yet; at this point it could
+  # _only_ be an extant branch (e.g. origin/main), our starting point. This is a footgun
+  # that makes it more likely I'll push to main accidentally.
+  gb worktree add -q --no-track -b "$branch" "$path" "$start"
+  apply_templates "$path"
+  run_hooks post-create "$path" "$branch"
+  emit "$path"
+}
+
+cmd_co() {
+  need_root
+  local branch='' dir=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --)   shift; branch=${1:?}; shift;;
+      -*)   die "unknown option for co: $1";;
+      *)  if [ -z "$branch" ]; then branch=$1; elif [ -z "$dir" ]; then dir=$1;
+          else die "too many arguments to co"; fi; shift;;
+    esac
+  done
+  [ -n "$branch" ] || die "co needs a branch name"
+  branch=${branch#origin/}
+
+  local local_exists=0 remote_exists=0
+  has_local "$branch"  && local_exists=1
+  has_remote "$branch" && remote_exists=1
+  if [ $local_exists -eq 0 ] && [ $remote_exists -eq 0 ]; then
+    die "no such branch '$branch' (use: $PROGNAME new $branch)"
+  fi
+
+  [ -n "$dir" ] || dir=$(flatten "$branch")
+  local path="$ROOT/$TREES/$dir"
+  guard_target_dir "$path" "$branch"
+
+  if [ $local_exists -eq 1 ]; then
+    gb worktree add -q "$path" "$branch"
+  else
+    gb worktree add -q -b "$branch" "$path" "origin/$branch"
+  fi
+
+  # Repair a missing upstream. A wrong one is reported by ls and left to
+  # user to handle
+  if [ $remote_exists -eq 1 ]; then
+    if ! git -C "$path" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' >/dev/null 2>&1; then
+      gb branch --set-upstream-to="origin/$branch" "$branch" >/dev/null
+      say "set upstream of '$branch' to origin/$branch"
+    fi
+  fi
+
+  apply_templates "$path"
+  run_hooks post-create "$path" "$branch"
+  emit "$path"
+}
+
+cmd_rm() {
+  need_root
+  local target='' delbranch='' force=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --branch)        delbranch=1; shift;;
+      --force|-f)      force=1; shift;;
+      --on-conflict=*) ON_CONFLICT=${1#--on-conflict=}; shift;;
+      --on-conflict)   ON_CONFLICT=${2:?}; shift 2;;
+      -*)              die "unknown option for rm: $1";;
+      *)   if [ -z "$target" ]; then target=$1; else die "too many arguments to rm"; fi; shift;;
+    esac
+  done
+  [ -n "$target" ] || die "rm needs a worktree directory or branch"
+
+  local line path branch
+  line=$(resolve_worktree "$target") || die "no worktree matching '$target'"
+  path=${line%%$'\t'*}
+  branch=${line#*$'\t'}
+
+  if [ ! -d "$path" ]; then
+    gb worktree prune
+    say "pruned stale worktree entry: $path"
+  else
+    if [ -z "$force" ] && [ -n "$(git -C "$path" status --porcelain || true)" ]; then
+      die "$path has uncommitted changes (commit, stash, or pass --force)"
+    fi
+    if [ -z "$force" ]; then
+      local holders
+      holders=$(procs_in "$path")
+      if [ -n "$holders" ]; then
+        warn "processes are running inside $path:"
+        printf '%s\n' "$holders" | sed 's/^/  /' >&2
+        die "refusing to remove (stop them, or pass --force)"
+      fi
+    fi
+    reconcile "$path"
+    run_hooks pre-remove "$path" "$branch"
+    if [ -n "$force" ]; then
+      gb worktree remove --force "$path"
+    else
+      gb worktree remove "$path"
+    fi
+    say "removed worktree $path"
+  fi
+
+  if [ -n "$delbranch" ] && [ -n "$branch" ]; then
+    if [ -n "$force" ]; then
+      gb branch -D "$branch" >/dev/null
+    else
+      gb branch -d "$branch" >/dev/null \
+        || die "branch '$branch' is not fully merged (pass --force to delete anyway)"
+    fi
+    say "deleted branch $branch"
+  fi
+}
+
+cmd_apply() {
+  need_root
+  local dryrun='' targets=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --dry-run)       dryrun=1; shift;;
+      --on-conflict=*) ON_CONFLICT=${1#--on-conflict=}; shift;;
+      -*)              die "unknown option for apply: $1";;
+      *)               targets+=("$1"); shift;;
+    esac
+  done
+
+  local paths=()
+  if [ ${#targets[@]} -gt 0 ]; then
+    local t line
+    for t in "${targets[@]}"; do
+      line=$(resolve_worktree "$t") || die "no worktree matching '$t'"
+      paths+=("${line%%$'\t'*}")
+    done
+  else
+    local line path
+    while IFS= read -r line; do
+      case $line in
+        'worktree '*) path=${line#worktree }
+                      [ "$path" = "$BARE" ] || [ ! -d "$path" ] || paths+=("$path");;
+      esac
+    done < <(gb worktree list --porcelain)
+  fi
+
+  collect_templates
+  local path rel changed=0
+  for path in ${paths[@]+"${paths[@]}"}; do
+    for rel in "${!TEMPLATES[@]}"; do
+      if [ ! -e "$path/$rel" ]; then
+        changed=1
+        if [ -n "$dryrun" ]; then say "missing : $path/$rel"
+        else mkdir -p "$path/$(dirname "$rel")"; cp -a "${TEMPLATES[$rel]}" "$path/$rel"
+             say "added   : $path/$rel"; fi
+      elif ! cmp -s "$path/$rel" "${TEMPLATES[$rel]}"; then
+        changed=1
+        if [ -n "$dryrun" ]; then say "differs : $path/$rel"
+        else reconcile "$path"; fi
+      fi
+    done
+  done
+  [ $changed -eq 0 ] && say "all worktrees match their templates"
+  return 0
+}
+
+# Truncate to width, dealing with too-long branch names.
+trunc() {
+  local s=$1 w=$2
+  if [ ${#s} -le "$w" ]; then printf '%s' "$s"; else printf '%s...' "${s:0:$((w - 3))}"; fi
+}
+
+# Both ends of a worktree link are stored as absolute paths, so copying or moving
+# a root leaves EVERYTHING in the copy pointing at the original location: the copy's
+# worktrees reference the original repo, and the copy repo lists the
+# originals worktree directories. The original is untouched and still correct.
+#
+# Running git inside the copy therefore drives the original repository, and tbh is a footgun.
+#
+# `git worktree repair` fixes both directions, but the paths must be named: the
+# registry still holds the old ones, so it cannot discover them itself.
+cmd_repair() {
+  need_root
+  local d paths=()
+  for d in "$ROOT/$TREES"/*/; do
+    d=${d%/}
+    if [ ! -e "$d/.git" ]; then continue; fi
+    paths+=("$d")
+  done
+  if [ ${#paths[@]} -eq 0 ]; then
+    say "no worktree directories found under $ROOT"
+    return 0
+  fi
+  # stdout stays clean; git's repair chatter is diagnostic
+  gb worktree repair "${paths[@]}" >&2
+  gb worktree prune
+  say "repaired ${#paths[@]} worktree(s) under $ROOT"
+}
+
+cmd_ls() {
+  need_root
+  local line path branch up ahead behind dirty note i
+  local -a dirs=() brs=() ups=() ahs=() behs=() drts=() notes=()
+
+  while IFS= read -r line; do
+    case $line in
+      'worktree '*) path=${line#worktree }; branch=''; continue;;
+      'branch '*)   branch=${line#branch refs/heads/}; continue;;
+      '') ;;
+      *) continue;;
+    esac
+    [ -n "${path:-}" ] || continue
+    if [ "$path" = "$BARE" ]; then path=''; continue; fi
+
+    note=''
+    if [ ! -d "$path" ]; then
+      dirs+=("${path##*/}"); brs+=("${branch:-?}"); ups+=('-')
+      ahs+=('-'); behs+=('-'); drts+=('-'); notes+=('MISSING (prunable)')
+      path=''; continue
+    fi
+
+    up=$(git -C "$path" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)
+    if [ -n "$up" ]; then
+      ahead=$(git -C "$path" rev-list --count "$up..HEAD" 2>/dev/null || echo '?')
+      behind=$(git -C "$path" rev-list --count "HEAD..$up" 2>/dev/null || echo '?')
+      if [ -n "$branch" ] && has_remote "$branch" && [ "$up" != "origin/$branch" ]; then
+        note="WRONG UPSTREAM (expected origin/$branch)"
+      fi
+    else
+      # No upstream. Fall back to the push-remote, which is where this branch
+      # actually goes when pushing.
+      up='-none-'; ahead='-'; behind='-'
+      local pr pref
+      pr=$(push_remote_for "$branch")
+      pref="refs/remotes/$pr/$branch"
+      if [ -n "$pr" ] && [ -n "$branch" ] && gb rev-parse --verify --quiet "$pref" >/dev/null; then
+        up="$pr/$branch (push)"
+        ahead=$(git -C "$path" rev-list --count "$pref..HEAD" 2>/dev/null || echo '?')
+        behind=$(git -C "$path" rev-list --count "HEAD..$pref" 2>/dev/null || echo '?')
+        note="no upstream; counted against push-remote"
+      elif [ -n "$branch" ] && has_remote "$branch"; then
+        note="no upstream; set with: git branch --set-upstream-to=origin/$branch $branch"
+      fi
+    fi
+    dirty=$(git -C "$path" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+
+    dirs+=("${path##*/}"); brs+=("${branch:-(detached)}"); ups+=("$up")
+    ahs+=("$ahead"); behs+=("$behind"); drts+=("$dirty"); notes+=("$note")
+    path=''
+  done < <(gb worktree list --porcelain; printf '\n')
+
+  if [ ${#dirs[@]} -eq 0 ]; then say "no worktrees"; return 0; fi
+
+  local wd=3 wb=6 wu=8
+  for i in "${!dirs[@]}"; do
+    if [ ${#dirs[i]} -gt $wd ]; then wd=${#dirs[i]}; fi
+    if [ ${#brs[i]}  -gt $wb ]; then wb=${#brs[i]}; fi
+    if [ ${#ups[i]}  -gt $wu ]; then wu=${#ups[i]}; fi
+  done
+  if [ $wd -gt 34 ]; then wd=34; fi
+  if [ $wb -gt 34 ]; then wb=34; fi
+  if [ $wu -gt 28 ]; then wu=28; fi
+
+  printf "%-${wd}s  %-${wb}s  %-${wu}s  %5s %6s %5s\n" DIR BRANCH UPSTREAM AHEAD BEHIND DIRTY
+  for i in "${!dirs[@]}"; do
+    printf "%-${wd}s  %-${wb}s  %-${wu}s  %5s %6s %5s" \
+      "$(trunc "${dirs[i]}" $wd)" "$(trunc "${brs[i]}" $wb)" "$(trunc "${ups[i]}" $wu)" \
+      "${ahs[i]}" "${behs[i]}" "${drts[i]}"
+    if [ -n "${notes[i]}" ]; then printf '  %s\n' "${notes[i]}"; else printf '\n'; fi
+  done
+}
+
+# ---------------------------------------------------------------- dispatch
+
+cmd=${1:-ls}
+[ $# -gt 0 ] && shift || true
+case $cmd in
+  clone)             cmd_clone "$@";;
+  adopt)             cmd_adopt "$@";;
+  new)               cmd_new "$@";;
+  co)                cmd_co "$@";;
+  rm)                cmd_rm "$@";;
+  apply)             cmd_apply "$@";;
+  repair)            cmd_repair "$@";;
+  git)               cmd_git "$@";;
+  ls)                cmd_ls "$@";;
+  help|-h|--help)    usage; exit 0;;
+  *)                 die "unknown command '$cmd' (try: $PROGNAME help)";;
+esac
