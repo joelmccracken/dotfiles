@@ -39,11 +39,28 @@
 ;; change `org-directory'. It must be set before org loads!
 ;; (setq org-directory "~/freckle/notes/")
 
+(defun jnm/workstation-name ()
+  "This machine's workstation name, or nil if none.
+
+Read from the state file `fun' maintains -- see
+`workstationNameStateFile' in funstation's Funstation.hs.
+
+nil means `fun' has not bootstrapped this machine yet.
+Deliberately NOT the OS hostname."
+  (let ((file "~/.local/state/funstation/workstationName"))
+    (when (file-readable-p file)
+      (let ((name (string-trim (with-temp-buffer
+                                 (insert-file-contents file)
+                                 (buffer-string)))))
+        (unless (string-empty-p name) name)))))
+
 (defun jnm/org-common-config (dir)
   (setq org-directory (file-name-as-directory dir))
   (setq org-roam-directory (concat org-directory "zettel/"))
 
-  (setq org-roam-db-location (concat org-directory "org-roam." (getenv "WS_NAME") ".db"))
+  (setq org-roam-db-location
+        (concat org-directory
+                "org-roam." (or (jnm/workstation-name) "default") ".db"))
   (setq org-id-locations-file (concat org-directory ".orgids.el"))
   (setq org-agenda-files
         (mapcar (lambda (f) (concat org-directory f))
@@ -75,15 +92,19 @@
   ;; make header less annoyingly large
   (agent-shell-header-style 'text))
 
-(let* ((ws-name "aeglos";; (getenv "WS_NAME") temporary hack, fix
-                )
-       (ws-cfg (concat (or (getenv "WS_CONFIG") "~/.config/funstation")
-                       "/hosts/"
-                       ws-name
-                       "/config.el")))
-  (message "ws-cfg: %s" ws-cfg)
-  (when (and ws-name (file-exists-p ws-cfg))
-    (load ws-cfg)))
+;; Load this machine's host config.  No workstation name means none is loaded
+(let* ((ws-name (jnm/workstation-name))
+       (ws-cfg (and ws-name
+                    (concat (or (getenv "WS_CONFIG") "~/.config/funstation")
+                            "/hosts/"
+                            ws-name
+                            "/config.el"))))
+  (if (and ws-cfg (file-exists-p ws-cfg))
+      (progn
+        (message "funstation: loading host config %s" ws-cfg)
+        (load ws-cfg))
+    (message "funstation: no host config loaded (workstation: %s)"
+             (or ws-name "none resolved"))))
 
 (defun jnm/ef-ssh-belthronding ()
   "open EF via ssh on belthronding"

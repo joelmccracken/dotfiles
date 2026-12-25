@@ -27,14 +27,21 @@ set -euo pipefail
 
 # Note [Test hooks]
 # ~~~~~~~~~~~~~~~~~
-# WS_SYNC_HOME, WS_SYNC_HOME_GIT_DIR and WS_SYNC_DOTFILES relocate the two
-# checkouts, so the code paths that write to the live repo can be exercised
-# against a throwaway fixture.  Unset in every real use.
+# Every path this script knows about is overridable, so the code paths that
+# write to the live repo can be exercised against a throwaway fixture.  Unset
+# in every real use.
+#
+# WS_SYNC_HOME and WS_SYNC_HOME_GIT_DIR relocate the live checkout;
+# WS_SYNC_DOTFILES the wip one; WS_SYNC_FUNSTATION, WS_SYNC_HUB and
+# WS_SYNC_NIXOS the three plain clones.  WS_SYNC_NIXOS in particular lets the
+# NixOS-only code be exercised on a machine that has no /etc/nixos, and lets
+# the macOS shape be exercised on Linux.
 ws_home="${WS_SYNC_HOME:-$HOME}"
 home_git_dir="${WS_SYNC_HOME_GIT_DIR:-$ws_home/.git-dir}"
 dotfiles="${WS_SYNC_DOTFILES:-$ws_home/Projects/dotfiles}"
-funstation="${ws_home}/Projects/funstation"
-nixos=/etc/nixos
+funstation="${WS_SYNC_FUNSTATION:-$ws_home/Projects/funstation}"
+hub="${WS_SYNC_HUB:-$ws_home/Projects/workstation_hub}"
+nixos="${WS_SYNC_NIXOS:-/etc/nixos}"
 
 # Note [Crossing the object-store boundary]
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -145,6 +152,12 @@ dirty_phrase() {
   esac
 }
 
+# dirty_count for an ordinary clone, which -- unlike the home repo -- keeps its
+# git dir where git expects it.
+repo_dirty() {
+  dirty_count "$(git -C "$1" rev-parse --absolute-git-dir)" "$1"
+}
+
 # How $3 sits relative to $2, both refs in repo $1, phrased against the name $4
 # ("1 behind origin", "in step with live").  The noun is an argument so each
 # branch can pick the preposition that actually reads.
@@ -193,6 +206,19 @@ do_init() {
 require_remote() {
   git -C "$1" remote get-url "$2" >/dev/null 2>&1 \
     || die "no '$2' remote in $1 -- run: ws-sync init"
+}
+
+# Fetch origin in a plain clone, tolerating both absence and failure.
+# A machine may not have every checkout, and some may be private, so a machine
+# without the key cannot fetch it.
+#
+# $dotfiles is deliberately not fetched through this: it is the repo everything
+# else is reported against, so a failure there stops.
+fetch_clone() {
+  local path="$1"
+  [[ -d "$path" ]] || return 0
+  git -C "$path" remote get-url origin >/dev/null 2>&1 || return 0
+  git -C "$path" fetch --quiet origin || note "could not fetch $path"
 }
 
 # Note [Finding drift]
@@ -354,6 +380,44 @@ report_home() {
   echo
 }
 
+# Note [Plain clones]
+# ~~~~~~~~~~~~~~~~~~~
+# funstation, workstation_hub and /etc/nixos are ordinary clones: no live/wip
+# pair, so origin is the only comparison that matters and the common part of
+# each report is two rows.
+#
+# Every one of them may be absent.
+# /etc/nixos exists only on NixOS, and a machine may have others checked out
+# so absence is a reportable state, not an error.
+# Branch is read rather than assumed: funstation and workstation_hub are on
+# master where /etc/nixos is on main.
+#
+# Returns non-zero when the repo is unusable, having already said why, so a
+# caller can skip whatever else it would have printed.
+report_clone_rows() {
+  local path="$1" fallback_branch="$2" absent="$3"
+
+  if [[ ! -d "$path" ]]; then
+    row - "${dim}${absent}${off}"; return 1
+  fi
+  if ! git -C "$path" rev-parse --git-dir >/dev/null 2>&1; then
+    row - "${red}not readable as a git repo${off}"
+    row - "${dim}try: git config --global --add safe.directory $path${off}"
+    return 1
+  fi
+
+  row head "$(short "$path" HEAD)  $(dirty_phrase "$(repo_dirty "$path")")"
+
+  local branch ref
+  branch="$(git -C "$path" symbolic-ref --quiet --short HEAD || echo "$fallback_branch")"
+  ref="origin/$branch"
+  if git -C "$path" rev-parse --verify --quiet "$ref" >/dev/null; then
+    row origin "$(short "$path" "$ref")  ${dim}HEAD is $(divergence "$path" "$ref" HEAD origin)${off}"
+  else
+    row origin "${dim}no $ref ref; run with --fetch${off}"
+  fi
+}
+
 # Note [nix build is the deploy step]
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # `fun` on PATH resolves to ~/Projects/funstation/result/bin/fun -- the result
@@ -366,16 +430,11 @@ report_home() {
 # the build.  What `status` can usefully report instead is whether result is
 # stale, which needs .last-build-commit to be recorded at build time.
 report_funstation() {
-  local head dirty built on_path
+  local built on_path
 
-  header funstation '~/Projects/funstation'
-  head="$(short "$funstation" HEAD)"
-  dirty="$(dirty_count "$(git -C "$funstation" rev-parse --absolute-git-dir)" "$funstation")"
-  row head "$head  $(dirty_phrase "$dirty")"
-
-  if git -C "$funstation" rev-parse --verify --quiet origin/master >/dev/null; then
-    row origin "$(short "$funstation" origin/master)  ${dim}HEAD is $(divergence "$funstation" origin/master HEAD origin)${off}"
-  fi
+  header funstation "$funstation"
+  report_clone_rows "$funstation" master 'absent; not checked out here' \
+    || { echo; return; }
 
   if [[ -L "$funstation/result" ]]; then
     built="$(readlink "$funstation/result")"
@@ -475,30 +534,20 @@ report_nixos_pin() {
 
 report_nixos() {
   header nixos "$nixos"
-  if [[ ! -d "$nixos" ]]; then
-    row - "${dim}absent (not a NixOS machine)${off}"; echo; return
-  fi
-  if ! git -C "$nixos" rev-parse --git-dir >/dev/null 2>&1; then
-    row - "${red}not readable as a git repo${off}"
-    row - "${dim}try: git config --global --add safe.directory $nixos${off}"
-    echo; return
-  fi
-  row head "$(short "$nixos" HEAD)  $(dirty_phrase \
-    "$(git -C "$nixos" status --porcelain --untracked-files=no | wc -l | tr -d ' ')")"
-
-  # A plain checkout with a single branch, so origin is the only comparison
-  # that matters -- there is no wip/live pair here.  The branch is read rather
-  # than assumed: this repo is on `main` where the home repo is on `master`.
-  local branch ref
-  branch="$(git -C "$nixos" symbolic-ref --quiet --short HEAD || echo main)"
-  ref="origin/$branch"
-  if git -C "$nixos" rev-parse --verify --quiet "$ref" >/dev/null; then
-    row origin "$(short "$nixos" "$ref")  ${dim}HEAD is $(divergence "$nixos" "$ref" HEAD origin)${off}"
-  else
-    row origin "${dim}no $ref ref; run with --fetch${off}"
-  fi
-
+  report_clone_rows "$nixos" main 'absent (not a NixOS machine)' \
+    || { echo; return; }
   report_nixos_pin
+  echo
+}
+
+# workstation_hub holds notes, rules and plans only: nothing it tracks is read
+# by the running system, so it has no apply step and its report is just the two
+# common rows.  It is a *private* repo, so on a machine without the key the
+# origin ref simply never appears; see fetch_clone.
+report_hub() {
+  header 'hub' "$hub"
+  report_clone_rows "$hub" master 'absent; not checked out here' \
+    || { echo; return; }
   echo
 }
 
@@ -506,6 +555,7 @@ do_status() {
   mirror_home
   report_home
   report_funstation
+  report_hub
   report_nixos
 }
 
@@ -793,11 +843,9 @@ done
 
 if $fetch; then
   git -C "$dotfiles" fetch --quiet origin
-  git -C "$funstation" fetch --quiet origin
-  # Absent on the macOS machines, and only recently given a remote at all.
-  if [[ -d "$nixos" ]] && git -C "$nixos" remote get-url origin >/dev/null 2>&1; then
-    git -C "$nixos" fetch --quiet origin || note "could not fetch $nixos"
-  fi
+  fetch_clone "$funstation"
+  fetch_clone "$hub"
+  fetch_clone "$nixos"
 fi
 
 case "$cmd" in

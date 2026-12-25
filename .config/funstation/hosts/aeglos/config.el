@@ -2,7 +2,7 @@
 
 ;; [[file:../../workstation.org::*aeglos/][aeglos/:1]]
 (after! org
-  (jnm/org-common-config "~/EF/" )
+  (jnm/org-common-config "~/obsidian/obsidian-notes/")
 
   (setq org-mobile-directory "~/Dropbox/Apps/MobileOrg")
   (setq org-mobile-files (org-agenda-files))
