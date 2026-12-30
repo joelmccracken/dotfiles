@@ -43,7 +43,9 @@ properties:
     params:
       gitDir: .git-dir
       remoteUrl: "git@github.com:joelmccracken/dotfiles.git"
-      branch: master
+      # Normally master. Set HOME_DOTFILES_BRANCH to check this machine's home
+      # dir out from a different branch (for tests e.g.)
+      branch: "${HOME_DOTFILES_BRANCH:-master}"
   - name: nix-daemon
     type: NixDaemon
     params:
