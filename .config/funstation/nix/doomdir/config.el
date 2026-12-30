@@ -71,6 +71,11 @@ Deliberately NOT the OS hostname."
   :mode "\\.daml\\'"
   :commands (daml-mode))
 
+;; Tell me when an agent shell I'm not looking at is waiting for input.
+;; Only adds hooks, so it's safe to turn on before agent-shell itself loads.
+(load! "lisp/agent-shell-notify")
+(+agent-shell-notify-mode +1)
+
 ;; `M-x agent-shell-anthropic-start-claude-code' to begin.
 (use-package! agent-shell
   :defer t
@@ -90,7 +95,13 @@ Deliberately NOT the OS hostname."
   ;; `M-x agent-shell' goes straight to Claude Code, no agent picker.
   (agent-shell-preferred-agent-config 'claude-code)
   ;; make header less annoyingly large
-  (agent-shell-header-style 'text))
+  (agent-shell-header-style 'text)
+  :config
+  ;; How long a shell sits unanswered before `lisp/agent-shell-notify' counts
+  ;; it as waiting. NB. an alist gives per-event timeouts, e.g.:
+  ;;   (setq agent-shell-idle-timeout '((permission-request . 0)
+  ;;                                    (turn-complete . 15)))
+  (setq agent-shell-idle-timeout 1))
 
 ;; Load this machine's host config.  No workstation name means none is loaded
 (let* ((ws-name (jnm/workstation-name))
@@ -121,6 +132,7 @@ Deliberately NOT the OS hostname."
 (map! :leader (:prefix-map ("SPC" . "custom keybinds")
                            "e" #'jnm/ef-ssh-belthronding
                            "d" #'jnm/org-ts
+                           "a" #'+agent-shell-notify-next
                            ))
 
 (after! +popup
