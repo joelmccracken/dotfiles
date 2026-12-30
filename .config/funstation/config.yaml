@@ -19,6 +19,13 @@ workstations:
     use: [ git-home-dir, home-manager, bitwarden-secrets, workstation-hub ]
   - name: "belthronding" # cloud workstation VM
     use: [] # properties TBD
+  # CI profiles. Exercised by .github/workflows/ci.yaml. omit remote-access and brew bundle
+  - name: "ci_ubuntu"    # CI, x86_64-linux
+    use: [ sudoers, nix-daemon, git-home-dir, home-manager, bitwarden-secrets, workstation-hub ]
+  - name: "ci_macos_arm" # CI, aarch64-darwin
+    use: [ sudoers, nix-daemon, git-home-dir, home-manager, bitwarden-secrets, workstation-hub ]
+  - name: "ci_macos_x86" # CI, x86_64-darwin -- nightly only
+    use: [ sudoers, nix-daemon, git-home-dir, home-manager, bitwarden-secrets, workstation-hub ]
 properties:
   - name: sudoers
     type: Sudoers

@@ -253,7 +253,11 @@
         })
 
         (macConfig {
-          user = "runner"; ws-name = "ci_macos"; system = "x86_64-darwin"; home = "/Users/runner";
+          user = "runner"; ws-name = "ci_macos_arm"; system = "aarch64-darwin"; home = "/Users/runner";
+        })
+
+        (macConfig {
+          user = "runner"; ws-name = "ci_macos_x86"; system = "x86_64-darwin"; home = "/Users/runner";
         })
 
         (linuxConfig {
